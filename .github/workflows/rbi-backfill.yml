@@ -1,0 +1,106 @@
+# .github/workflows/rbi-backfill.yml
+# Historical backfill in bounded chunks. Each run walks up to --max-seconds of
+# the id space, persists rbi_ingest_state.backfill_cursor, then (if a PAT is
+# present) re-dispatches itself to continue — sidestepping the 6h job ceiling
+# without ever losing progress. Without a PAT it does one chunk per invocation;
+# drive the chain from cron-job.org via repository_dispatch instead:
+#   POST /repos/<owner>/<repo>/dispatches
+#   {"event_type":"rbi-backfill","client_payload":{"type":"notification","max_seconds":"18000"}}
+
+name: RBI backfill (chunked)
+
+on:
+  workflow_dispatch:
+    inputs:
+      type:
+        description: doc_type to backfill
+        type: choice
+        options: [notification, press_release, speech, master_direction, master_circular, faq]
+        default: notification
+      max:
+        description: ceiling id (first run only; blank = auto-discover / use persisted)
+        type: string
+        default: ""
+      max_seconds:
+        description: per-run time budget in seconds (keep < ~20000 for the 6h ceiling)
+        type: string
+        default: "18000"
+      limit:
+        description: max ids this run (blank = unbounded within the time budget)
+        type: string
+        default: ""
+      embed:
+        description: embed inline (1) or store text only for a later pass (0)
+        type: choice
+        options: ["1", "0"]
+        default: "1"
+  repository_dispatch:
+    types: [rbi-backfill]
+
+permissions:
+  contents: read
+  actions: write        # allows gh to re-dispatch this workflow (PAT still needed to chain)
+
+concurrency:
+  group: rbi-backfill-${{ github.event.inputs.type || github.event.client_payload.type || 'all' }}
+  cancel-in-progress: false
+
+jobs:
+  backfill:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350        # under the 6h hosted-runner hard limit
+    env:
+      RBI_DB_DSN: ${{ secrets.RBI_DB_DSN }}
+      RBI_DELAY: "1.0"
+      RBI_EMBED: ${{ github.event.inputs.embed || github.event.client_payload.embed || '1' }}
+      DOC_TYPE: ${{ github.event.inputs.type || github.event.client_payload.type || 'notification' }}
+      MAX_ID: ${{ github.event.inputs.max || github.event.client_payload.max || '' }}
+      MAX_SECONDS: ${{ github.event.inputs.max_seconds || github.event.client_payload.max_seconds || '18000' }}
+      LIMIT: ${{ github.event.inputs.limit || github.event.client_payload.limit || '' }}
+      HAS_PAT: ${{ secrets.ACTIONS_PAT != '' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: System deps (tesseract for scanned-PDF OCR)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends tesseract-ocr
+
+      - name: Cache embedding model
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface
+          key: hf-all-MiniLM-L6-v2
+
+      - name: Install
+        run: pip install -r requirements.txt
+
+      - name: Backfill one chunk
+        id: backfill
+        run: |
+          ARGS="--type $DOC_TYPE --max-seconds $MAX_SECONDS"
+          [ -n "$MAX_ID" ] && ARGS="$ARGS --max $MAX_ID"
+          [ -n "$LIMIT" ]  && ARGS="$ARGS --limit $LIMIT"
+          echo "running: python rbi_backfill.py $ARGS"
+          python rbi_backfill.py $ARGS
+
+      - name: Re-dispatch next chunk
+        if: steps.backfill.outputs.complete == 'false' && env.HAS_PAT == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.ACTIONS_PAT }}
+        run: |
+          echo "cursor at ${{ steps.backfill.outputs.next_cursor }} — launching next chunk"
+          EXTRA=""
+          [ -n "$LIMIT" ] && EXTRA="-f limit=$LIMIT"
+          gh workflow run rbi-backfill.yml \
+            -f type="$DOC_TYPE" \
+            -f max_seconds="$MAX_SECONDS" \
+            -f embed="$RBI_EMBED" \
+            $EXTRA
+
+      - name: Backfill complete
+        if: steps.backfill.outputs.complete == 'true'
+        run: echo "✓ $DOC_TYPE backfill complete"
