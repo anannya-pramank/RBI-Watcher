@@ -1,0 +1,54 @@
+# .github/workflows/rbi-delta.yml
+# Going-forward delta: poll the 5 RSS feeds + upward id probe.
+# Short job (minutes). Three triggers: GitHub cron, manual, and an external
+# repository_dispatch so a reliable scheduler (e.g. cron-job.org) can drive it
+# if the GitHub cron lags — POST /repos/<owner>/<repo>/dispatches
+#   {"event_type":"rbi-delta"}   with a PAT and Accept: application/vnd.github+json
+
+name: RBI delta
+
+on:
+  schedule:
+    # UTC. ~09:45 / 13:30 / 17:30 / 20:45 IST, Mon–Sat (RBI publishes on business days).
+    - cron: "15 4,8,12,15 * * 1-6"
+  workflow_dispatch:
+  repository_dispatch:
+    types: [rbi-delta]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rbi-delta
+  cancel-in-progress: false
+
+jobs:
+  delta:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      RBI_DB_DSN: ${{ secrets.RBI_DB_DSN }}   # Supabase pooler: port 6543, '@' -> %40 in pw
+      RBI_EMBED: "1"
+      RBI_DELAY: "1.0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: System deps (tesseract for scanned-PDF OCR)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends tesseract-ocr
+
+      - name: Cache embedding model
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface
+          key: hf-all-MiniLM-L6-v2
+
+      - name: Install
+        run: pip install -r requirements.txt
+
+      - name: Poll feeds + probe
+        run: python rbi_delta.py --probe
